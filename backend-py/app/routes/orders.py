@@ -1,0 +1,306 @@
+import logging
+
+from fastapi import APIRouter
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import selectinload
+
+from ..db import DB
+from ..events import notify_order, notify_print
+from ..models import Cashier, Order, OrderItem, PrintRequest, Product, Table, User, utcnow
+from ..security import AuthDep
+from ..serialize import iso, order_with_items, row
+from ..validation import ApiError, int_id, money, text
+from . import Payload
+
+router = APIRouter()
+log = logging.getLogger("pdv.orders")
+
+PAYMENT_FIELDS = ("paidCash", "paidPix", "paidCard", "change", "tip")
+
+
+def _payment(payload: dict) -> dict[str, float]:
+    return {field: money(payload.get(field), field, 0) for field in PAYMENT_FIELDS}
+
+
+def _open_cashier(db: DB, restaurant_id: int) -> Cashier | None:
+    return db.scalar(
+        select(Cashier).where(Cashier.status == "Aberto", Cashier.restaurantId == restaurant_id).order_by(Cashier.id)
+    )
+
+
+def _pending_for_table(db: DB, restaurant_id: int, table: int) -> list[Order]:
+    return list(db.scalars(
+        select(Order)
+        .where(Order.tableNum == table, Order.status == "PENDENTE", Order.restaurantId == restaurant_id)
+        .order_by(Order.id)
+    ))
+
+
+@router.get("/orders/open")
+def open_orders(auth: AuthDep, db: DB):
+    orders = db.scalars(
+        select(Order)
+        .where(Order.status == "PENDENTE", Order.restaurantId == auth.restaurantId)
+        .options(selectinload(Order.items))
+        .order_by(Order.id)
+    )
+    # Junta pedidos pendentes duplicados da mesma mesa.
+    merged: dict[int, dict] = {}
+    for order in orders:
+        if not order.tableNum:
+            continue
+        data = order_with_items(order)
+        current = merged.get(order.tableNum)
+        if current is None:
+            merged[order.tableNum] = data
+            continue
+        for field in ("total", "paidCash", "paidPix", "paidCard", "change", "tip"):
+            current[field] += data[field]
+        current["items"].extend(data["items"])
+        if order.id > current["id"]:
+            current["id"] = order.id
+            current["createdAt"] = data["createdAt"]
+            current["clientName"] = order.clientName or current["clientName"]
+            current["waiterId"] = order.waiterId or current["waiterId"]
+            current["kitchenStatus"] = order.kitchenStatus
+    return [merged[table] for table in sorted(merged)]
+
+
+@router.post("/orders")
+def create_order(payload: Payload, auth: AuthDep, db: DB):
+    rid = auth.restaurantId
+    table = int_id(payload.get("tableNum"), "tableNum")
+    items = payload.get("items")
+    if not isinstance(items, list) or not 0 < len(items) <= 200:
+        raise ApiError(400, "Lista de itens inválida.")
+
+    requested: list[tuple[int, int, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ApiError(400, "Lista de itens inválida.")
+        quantity = item.get("quantity")
+        if isinstance(quantity, bool) or not isinstance(quantity, (int, float)) or quantity != int(quantity) \
+                or not 1 <= quantity <= 999:
+            raise ApiError(400, "Quantidade inválida.")
+        note = item.get("observation") or ""
+        if not isinstance(note, str) or len(note.strip()) > 140:
+            raise ApiError(400, "Observação inválida (máximo de 140 caracteres).")
+        requested.append((int_id(item.get("id"), "item.id"), int(quantity), note.strip()))
+
+    # O preço vem sempre do cadastro, nunca do cliente.
+    product_ids = {product_id for product_id, _, _ in requested}
+    catalog = {pid: (price, name) for pid, price, name in db.execute(
+        select(Product.id, Product.price, Product.name).where(Product.id.in_(product_ids), Product.restaurantId == rid)
+    )}
+    prices = {pid: price for pid, (price, _) in catalog.items()}
+    if len(prices) != len(product_ids):
+        raise ApiError(400, "Produto inválido.")
+    total = round(sum(prices[pid] * qty for pid, qty, _ in requested) * 100) / 100
+
+    order_id = payload.get("orderId")
+    query = select(Order).where(Order.status == "PENDENTE", Order.restaurantId == rid)
+    query = query.where(Order.id == int_id(order_id, "orderId")) if order_id else query.where(Order.tableNum == table)
+    order = db.scalar(query.order_by(Order.id).limit(1).with_for_update())
+    if order_id and order is None:
+        raise ApiError(404, "Pedido aberto não encontrado.")
+
+    if order is not None:
+        order.total = Order.total + total
+        order.kitchenStatus = "PENDING"
+    else:
+        client = payload.get("clientName")
+        order = Order(
+            tableNum=table,
+            total=total,
+            clientName=text(client, "clientName", 80) if client else f"Mesa {table}",
+            status="PENDENTE",
+            kitchenStatus="PENDING",
+            waiterId=str(auth.userId),
+            restaurantId=rid,
+            createdAt=utcnow(),
+        )
+        db.add(order)
+    db.flush()
+
+    db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id) for pid, qty, _ in requested)
+    print_request = None
+    if not payload.get("skipPrint"):
+        print_request = PrintRequest(tableNum=table, orderId=order.id, status="pending", createdAt=utcnow())
+        db.add(print_request)
+    db.commit()
+    db.refresh(order)
+
+    notify_order(rid, order.id)
+    if print_request is not None:
+        # Só os itens deste lançamento: a cozinha não recebe de novo o que já foi pedido.
+        # A observação não é gravada no banco (não há coluna); vai só no ticket da cozinha.
+        ticket = {
+            "tableNum": table,
+            "waiterName": auth.name or "Não informado",
+            "createdAt": iso(order.createdAt),
+            "items": [{"name": catalog[pid][1], "quantity": qty, "price": catalog[pid][0], "observation": note}
+                      for pid, qty, note in requested],
+        }
+        notify_print(rid, print_request.id, order.id, print_request.status, ticket)
+    return row(order)
+
+
+def _settle(db: DB, orders: list[Order], cashier: Cashier) -> None:
+    db.execute(
+        update(Order)
+        .where(Order.id.in_([o.id for o in orders]))
+        .values(status="CONCLUIDO", cashierId=cashier.id, kitchenStatus="DELIVERED")
+    )
+
+
+@router.post("/orders/close")
+def close_table(payload: Payload, auth: AuthDep, db: DB):
+    paid = _payment(payload)
+    table = int_id(payload.get("tableNum"), "tableNum")
+    rid = auth.restaurantId
+
+    cashier = _open_cashier(db, rid)
+    if cashier is None:
+        raise ApiError(400, "Não há um caixa aberto para registrar o pagamento.")
+    orders = _pending_for_table(db, rid, table)
+    if not orders:
+        raise ApiError(400, "Nenhum pedido encontrado para esta mesa.")
+
+    _settle(db, orders, cashier)
+    last = orders[-1]
+    for field, value in paid.items():
+        setattr(last, field, value)
+    db.commit()
+    db.refresh(last)
+    notify_order(rid, last.id)
+    log.info("Mesa %s fechada (pedido %s)", table, last.id)
+    return row(last)
+
+
+@router.post("/orders/pay")
+def pay_table(payload: Payload, auth: AuthDep, db: DB):
+    paid = _payment(payload)
+    table = int_id(payload.get("tableNum"), "tableNum")
+    rid = auth.restaurantId
+
+    cashier = _open_cashier(db, rid)
+    if cashier is None:
+        raise ApiError(400, "Não há um caixa aberto para registrar o pagamento.")
+    orders = _pending_for_table(db, rid, table)
+    if not orders:
+        raise ApiError(400, "Nenhum pedido aberto encontrado para esta mesa.")
+
+    last = orders[-1]
+    last.paidCash += paid["paidCash"]
+    last.paidPix += paid["paidPix"]
+    last.paidCard += paid["paidCard"]
+    last.tip += paid["tip"]
+
+    bill = sum(o.total for o in orders)
+    paid_so_far = last.paidCash + last.paidPix + last.paidCard
+    fully_paid = round((paid_so_far - bill) * 100) >= 0
+
+    if fully_paid:
+        db.flush()
+        _settle(db, orders, cashier)
+    else:
+        last.cashierId = cashier.id
+    db.commit()
+    db.refresh(last)
+    notify_order(rid, last.id)
+    return {"order": row(last), "isFullyPaid": fully_paid}
+
+
+@router.post("/print-requests")
+def create_print_request(payload: Payload, auth: AuthDep, db: DB):
+    rid = auth.restaurantId
+    order = db.scalar(select(Order).where(Order.id == int_id(payload.get("orderId"), "orderId"),
+                                          Order.restaurantId == rid))
+    if order is None or not order.tableNum:
+        raise ApiError(404, "Pedido não encontrado.")
+
+    is_bill = payload.get("type") == "bill"
+    request = PrintRequest(tableNum=order.tableNum, orderId=order.id,
+                           status="pending_bill" if is_bill else "pending", createdAt=utcnow())
+    db.add(request)
+    if is_bill:
+        db.execute(update(Table).where(Table.number == order.tableNum, Table.restaurantId == rid)
+                   .values(status="billing"))
+    db.commit()
+
+    # A conta leva todos os pedidos abertos da mesa, não só o informado.
+    order_ids = [order.id]
+    if is_bill:
+        order_ids = [o.id for o in _pending_for_table(db, rid, order.tableNum)] or order_ids
+    items = db.scalars(select(OrderItem).where(OrderItem.orderId.in_(order_ids)).order_by(OrderItem.id))
+    waiter = None
+    if order.waiterId and order.waiterId.isdigit():
+        waiter = db.scalar(select(User.name).where(User.id == int(order.waiterId), User.restaurantId == rid))
+    ticket = {
+        "tableNum": order.tableNum,
+        "waiterName": waiter or "Não informado",
+        "createdAt": iso(order.createdAt),
+        "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price} for i in items],
+    }
+    notify_print(rid, request.id, order.id, request.status, ticket)
+    return row(request)
+
+
+@router.patch("/print-requests/{request_id}")
+def update_print_request(request_id: int, payload: Payload, auth: AuthDep, db: DB):
+    status = payload.get("status")
+    if status not in ("printed", "failed"):
+        raise ApiError(400, "Status inválido.")
+    request = db.get(PrintRequest, request_id)
+    request.status = status
+    db.commit()
+    notify_print(auth.restaurantId, request.id, request.orderId, status)
+    return row(request)
+
+
+@router.get("/orders/{order_id}")
+def get_order(order_id: int, auth: AuthDep, db: DB):
+    order = db.scalar(select(Order).where(Order.id == order_id).options(selectinload(Order.items)))
+    waiter = "Não informado"
+    if order.waiterId and order.waiterId.isdigit():
+        name = db.scalar(select(User.name).where(User.id == int(order.waiterId),
+                                                 User.restaurantId == auth.restaurantId))
+        waiter = name or waiter
+    return {**order_with_items(order), "waiterName": waiter}
+
+
+def _waiter_owns(auth, order: Order) -> None:
+    if auth.role == "WAITER" and (order.status != "PENDENTE" or order.waiterId != str(auth.userId)):
+        raise ApiError(403, "Você só pode cancelar pedidos abertos lançados por você.")
+
+
+@router.delete("/orders/{order_id}")
+def delete_order(order_id: int, auth: AuthDep, db: DB):
+    order = db.get(Order, order_id)
+    if order.status == "CONCLUIDO":
+        raise ApiError(409, "Vendas concluídas não podem ser excluídas.")
+    _waiter_owns(auth, order)
+    db.execute(delete(OrderItem).where(OrderItem.orderId == order_id))
+    db.execute(delete(PrintRequest).where(PrintRequest.orderId == order_id))
+    db.delete(order)
+    db.commit()
+    notify_order(auth.restaurantId, order_id)
+    return {"success": True, "message": "Pedido excluído com sucesso."}
+
+
+@router.delete("/orders/items/{item_id}")
+def delete_item(item_id: int, auth: AuthDep, db: DB):
+    item = db.get(OrderItem, item_id)
+    order = db.get(Order, item.orderId)
+    if order.status != "PENDENTE":
+        raise ApiError(409, "Só é possível remover itens de pedidos abertos.")
+    _waiter_owns(auth, order)
+
+    if item.quantity > 1:
+        item.quantity -= 1
+    else:
+        db.delete(item)
+    order.total = Order.total - item.price  # Subtrai o valor de UMA unidade
+    db.commit()
+    notify_order(auth.restaurantId, order.id)
+    return {"success": True, "message": "Unidade do item removida e total atualizado."}

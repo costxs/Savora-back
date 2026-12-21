@@ -1,0 +1,13 @@
+services:
+  backend:
+    build: .
+    container_name: yeshua-backend-py
+    ports:
+      - "3001:3001"
+    environment:
+      - DATABASE_URL=${DATABASE_URL:?Defina DATABASE_URL}
+      - JWT_SECRET=${JWT_SECRET:?Defina JWT_SECRET}
+      - CORS_ORIGINS=${CORS_ORIGINS:-app://.}
+      - TRUST_PROXY=${TRUST_PROXY:-1}
+      - APP_TIMEZONE=${APP_TIMEZONE:-America/Sao_Paulo}
+    restart: unless-stopped

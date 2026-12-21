@@ -1,0 +1,25 @@
+# Backend (FastAPI) no Render.
+# Virginia é a região do Render mais perto do banco do Supabase em São Paulo (sa-east-1).
+services:
+  - type: web
+    name: savora
+    runtime: python
+    region: virginia
+    plan: free # O gratuito adormece após 15 min sem requisições; o starter não.
+    rootDir: backend-py
+    buildCommand: pip install --require-hashes -r requirements.txt
+    # Um único processo: o canal de eventos e o limite de tentativas ficam em memória.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --no-server-header --timeout-keep-alive 75
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: app://.,https://pdv-app-sooty.vercel.app
+      - key: TRUST_PROXY
+        value: "1"
+      - key: APP_TIMEZONE
+        value: America/Sao_Paulo
