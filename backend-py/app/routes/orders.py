@@ -122,7 +122,8 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
         db.add(order)
     db.flush()
 
-    db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id) for pid, qty, _ in requested)
+    db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id, observation=note or None)
+               for pid, qty, note in requested)
     print_request = None
     if not payload.get("skipPrint"):
         print_request = PrintRequest(tableNum=table, orderId=order.id, status="pending", createdAt=utcnow())
@@ -133,7 +134,6 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
     notify_order(rid, order.id)
     if print_request is not None:
         # Só os itens deste lançamento: a cozinha não recebe de novo o que já foi pedido.
-        # A observação não é gravada no banco (não há coluna); vai só no ticket da cozinha.
         ticket = {
             "tableNum": table,
             "waiterName": auth.name or "Não informado",
@@ -240,7 +240,8 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
         "tableNum": order.tableNum,
         "waiterName": waiter or "Não informado",
         "createdAt": iso(order.createdAt),
-        "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price} for i in items],
+        "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price, "observation": i.observation or ""}
+                  for i in items],
     }
     notify_print(rid, request.id, order.id, request.status, ticket)
     return row(request)

@@ -127,6 +127,7 @@ class OrderItem(Base):
     price: Mapped[float] = mapped_column(Float)
     productId: Mapped[int] = mapped_column(Integer, fk("Product.id"))
     orderId: Mapped[int] = mapped_column(Integer, fk("Order.id"))
+    observation: Mapped[str | None] = mapped_column(String(140), nullable=True)
 
     product: Mapped[Product] = relationship(lazy="joined", innerjoin=True, viewonly=True)
 
