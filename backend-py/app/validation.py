@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 MAX_INT = 2_147_483_647
 
@@ -57,6 +58,14 @@ def valid_password(value: Any) -> str:
     if not isinstance(value, str) or not 8 <= len(value) <= 72 or len(value.encode()) > 72:
         raise ApiError(400, "A senha deve ter entre 8 e 72 caracteres.")
     return value
+
+
+def valid_email(value: Any) -> str:
+    """Email guardado em minúsculas: o índice único do banco também ignora maiúsculas."""
+    email = value.strip().lower() if isinstance(value, str) else ""
+    if len(email) > 254 or not EMAIL.match(email):
+        raise ApiError(400, "Informe um email válido.")
+    return email
 
 
 def hhmm(value: Any, field: str) -> str:

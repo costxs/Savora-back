@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from ..db import DB
 from ..models import User
 from ..security import ROLES, AuthDep, SlidingWindow, client_ip, hash_password, verify_password
-from ..validation import ApiError, text, valid_password
-from . import Payload
+from ..validation import ApiError, text, valid_email, valid_password
+from . import EMAIL_TAKEN, Payload, email_taken
 
 router = APIRouter()
 password_limiter = SlidingWindow(limit=5, seconds=15 * 60)
@@ -16,15 +17,30 @@ def list_users(restaurant_id: int, auth: AuthDep, db: DB):
     can_manage = auth.role in ("ADMIN", "MANAGER")
     users = db.scalars(select(User).where(User.restaurantId == auth.restaurantId).order_by(User.id))
     return [
-        {"id": u.id, "name": u.name, **({"username": u.username, "role": u.role} if can_manage else {})}
+        {"id": u.id, "name": u.name,
+         **({"username": u.username, "email": u.email, "role": u.role} if can_manage else {})}
         for u in users
     ]
+
+
+def _public(user: User) -> dict:
+    return {"id": user.id, "name": user.name, "username": user.username, "email": user.email, "role": user.role}
+
+
+def _save(db: DB) -> None:
+    try:
+        db.commit()
+    except IntegrityError:
+        # Dois cadastros com o mesmo email ao mesmo tempo: o índice único do banco barra o segundo.
+        db.rollback()
+        raise ApiError(400, EMAIL_TAKEN) from None
 
 
 @router.post("/users")
 def create_user(payload: Payload, auth: AuthDep, db: DB):
     name = text(payload.get("name"), "name")
     username = text(payload.get("username"), "username", 40)
+    email = valid_email(payload.get("email"))
     password = valid_password(payload.get("password"))
     role = payload.get("role")
     if role not in ROLES or (role == "ADMIN" and auth.role != "ADMIN"):
@@ -32,12 +48,30 @@ def create_user(payload: Payload, auth: AuthDep, db: DB):
 
     if db.scalar(select(User.id).where(User.username == username, User.restaurantId == auth.restaurantId)):
         raise ApiError(400, "Nome de usuário já existe neste restaurante.")
+    if email_taken(db, email):
+        raise ApiError(400, EMAIL_TAKEN)
 
-    user = User(name=name, username=username, password=hash_password(password), role=role,
+    user = User(name=name, username=username, email=email, password=hash_password(password), role=role,
                 restaurantId=auth.restaurantId)
     db.add(user)
-    db.commit()
-    return {"success": True, "user": {"id": user.id, "name": user.name, "username": user.username, "role": user.role}}
+    _save(db)
+    return {"success": True, "user": _public(user)}
+
+
+@router.put("/users/{user_id}")
+def update_user(user_id: int, payload: Payload, auth: AuthDep, db: DB):
+    """Admin e gerente cadastram o email de quem já existia antes do email ser obrigatório."""
+    user = db.get(User, user_id)
+    if user.role == "ADMIN" and auth.role != "ADMIN" and user.id != auth.userId:
+        raise ApiError(403, "Só o administrador altera os dados de outro administrador.")
+
+    email = valid_email(payload.get("email"))
+    if email_taken(db, email, except_id=user.id):
+        raise ApiError(400, EMAIL_TAKEN)
+
+    user.email = email
+    _save(db)
+    return {"success": True, "user": _public(user)}
 
 
 @router.post("/users/change-password")

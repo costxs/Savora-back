@@ -15,7 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import settings
 from .events import bus
 from .events import router as events_router
-from .routes import auth, cashier, catalog, orders, reports, staff
+from .routes import auth, cashier, catalog, orders, password, reports, staff
 from .security import guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -84,7 +84,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if settings.enable_docs else None,
 )
 
-for module in (auth, cashier, orders, catalog, reports, staff):
+for module in (auth, cashier, orders, catalog, password, reports, staff):
     app.include_router(module.router)
 app.include_router(events_router)
 

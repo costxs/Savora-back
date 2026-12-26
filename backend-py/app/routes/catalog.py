@@ -45,6 +45,64 @@ def create_product(payload: Payload, auth: AuthDep, db: DB):
     return row(product)
 
 
+MAX_IMPORT = 500
+
+
+@router.post("/products/import")
+def import_products(payload: Payload, auth: AuthDep, db: DB):
+    """Cadastro em lote (cardápio em PDF revisado no desktop). Cria as categorias que faltarem
+    e não duplica produto: o que já existe na mesma categoria é pulado ou tem o preço atualizado."""
+    items = payload.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_IMPORT:
+        raise ApiError(400, f"Envie de 1 a {MAX_IMPORT} produtos.")
+    update_existing = payload.get("updateExisting") is True
+    kitchen = payload.get("kitchen")
+    kitchen = text(kitchen, "kitchen", 60) if kitchen else "Cozinha Principal"
+    rid = auth.restaurantId
+
+    parsed = []
+    for n, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ApiError(400, f"Produto {n} inválido.")
+        try:
+            parsed.append((
+                text(item.get("name"), "name"),
+                money(item.get("price"), "price"),
+                text(item.get("category") or "Cardápio", "category", 60),
+            ))
+        except ApiError as error:
+            raise ApiError(400, f"Linha {n}: {error.detail}") from None
+
+    categories = {c.name.strip().lower(): c for c in db.scalars(select(Category).where(Category.restaurantId == rid))}
+    existing = {
+        (p.categoryId, p.name.strip().lower()): p
+        for p in db.scalars(select(Product).where(Product.restaurantId == rid))
+    }
+    created = updated = skipped = new_categories = 0
+    for name, price, category_name in parsed:
+        category = categories.get(category_name.lower())
+        if category is None:
+            category = Category(name=category_name, kitchen=kitchen, restaurantId=rid)
+            db.add(category)
+            db.flush()
+            categories[category_name.lower()] = category
+            new_categories += 1
+        key = (category.id, name.lower())
+        product = existing.get(key)
+        if product is None:
+            product = Product(name=name, price=price, cost=0, code="", categoryId=category.id, restaurantId=rid)
+            db.add(product)
+            existing[key] = product
+            created += 1
+        elif update_existing and product.price != price:
+            product.price = price
+            updated += 1
+        else:
+            skipped += 1
+    db.commit()
+    return {"created": created, "updated": updated, "skipped": skipped, "categoriesCreated": new_categories}
+
+
 @router.put("/products/{product_id}")
 def update_product(product_id: int, payload: Payload, auth: AuthDep, db: DB):
     fields = _product_fields(payload, db, auth.restaurantId)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, MetaData, String
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, MetaData, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from .config import settings
@@ -37,9 +37,21 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String)
     username: Mapped[str] = mapped_column(String)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     password: Mapped[str] = mapped_column(String)
     role: Mapped[str] = mapped_column(String, default="WAITER")
     restaurantId: Mapped[int] = mapped_column(Integer, fk("Restaurant.id"))
+
+
+class PasswordReset(Base):
+    """Código de redefinição de senha enviado por email. Só o hash fica no banco."""
+    __tablename__ = "PasswordReset"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    userId: Mapped[int] = mapped_column(Integer, fk("User.id"))
+    codeHash: Mapped[str] = mapped_column(String(64))
+    expiresAt: Mapped[datetime] = mapped_column(DateTime)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Shift(Base):
@@ -127,6 +139,7 @@ class OrderItem(Base):
     price: Mapped[float] = mapped_column(Float)
     productId: Mapped[int] = mapped_column(Integer, fk("Product.id"))
     orderId: Mapped[int] = mapped_column(Integer, fk("Order.id"))
+    observation: Mapped[str | None] = mapped_column(String(140), nullable=True)
 
     product: Mapped[Product] = relationship(lazy="joined", innerjoin=True, viewonly=True)
 
@@ -159,3 +172,5 @@ class PrintRequest(Base):
     orderId: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String, default="pending")
     createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # Comanda em JSON, para reimprimir se o computador estava desconectado quando ela saiu.
+    ticket: Mapped[str | None] = mapped_column(Text, nullable=True)

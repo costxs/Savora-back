@@ -129,7 +129,9 @@ CASH: tuple[Role, ...] = ("ADMIN", "MANAGER", "CASHIER")
 FLOOR: tuple[Role, ...] = ("ADMIN", "MANAGER", "CASHIER", "WAITER")
 KITCHEN: tuple[Role, ...] = ("ADMIN", "MANAGER", "KITCHEN")
 
-Resource = Literal["order", "item", "cashier", "product", "category", "payment", "shift", "print", "restaurant"]
+Resource = Literal[
+    "order", "item", "cashier", "product", "category", "payment", "shift", "print", "restaurant", "user"
+]
 
 
 @dataclass(frozen=True)
@@ -164,8 +166,10 @@ POLICY: tuple[Rule, ...] = (
     rule("DELETE", "/orders/items/:id", FLOOR, "item"),
     rule("POST", "/print-requests", FLOOR),
     rule("PATCH", "/print-requests/:id", ALL, "print"),
+    rule("GET", "/print-requests/pending", ("ADMIN", "MANAGER", "CASHIER", "KITCHEN")),
     rule("GET", "/products", ALL),
     rule("POST", "/products", MANAGERS),
+    rule("POST", "/products/import", MANAGERS),
     rule("PUT", "/products/:id", MANAGERS, "product"),
     rule("DELETE", "/products/:id", MANAGERS, "product"),
     rule("GET", "/categories", ALL),
@@ -188,10 +192,14 @@ POLICY: tuple[Rule, ...] = (
     rule("POST", "/financial/payables", MANAGERS),
     rule("GET", "/users/:id", ALL, "restaurant"),
     rule("POST", "/users", MANAGERS),
+    rule("PUT", "/users/:id", MANAGERS, "user"),
     rule("POST", "/users/change-password", ALL),
 )
 
-PUBLIC = {("POST", "/login"), ("POST", "/restaurants"), ("GET", "/health")}
+PUBLIC = {
+    ("POST", "/login"), ("POST", "/restaurants"), ("GET", "/health"),
+    ("POST", "/password/forgot"), ("POST", "/password/reset"),
+}
 
 
 def _belongs(db: Session, resource: Resource, id_: int, rid: int) -> bool:
@@ -217,6 +225,8 @@ def _belongs(db: Session, resource: Resource, id_: int, rid: int) -> bool:
             return exists(Shift.id == id_, Shift.restaurantId == rid)
         case "print":
             return exists(PrintRequest.id == id_, PrintRequest.orderId == Order.id, Order.restaurantId == rid)
+        case "user":
+            return exists(User.id == id_, User.restaurantId == rid)
 
 
 def guard(request: Request, db: Session = Depends(get_db)) -> None:

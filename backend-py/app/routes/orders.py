@@ -1,4 +1,6 @@
+import json
 import logging
+from datetime import timedelta
 
 from fastapi import APIRouter
 from sqlalchemy import delete, select, update
@@ -122,35 +124,48 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
         db.add(order)
     db.flush()
 
-    db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id) for pid, qty, _ in requested)
+    db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id, observation=note or None)
+               for pid, qty, note in requested)
     print_request = None
+    # Só os itens deste lançamento: a cozinha não recebe de novo o que já foi pedido.
+    ticket = {
+        "tableNum": table,
+        "waiterName": auth.name or "Não informado",
+        "createdAt": iso(order.createdAt),
+        "items": [{"name": catalog[pid][1], "quantity": qty, "price": catalog[pid][0], "observation": note}
+                  for pid, qty, note in requested],
+    }
     if not payload.get("skipPrint"):
-        print_request = PrintRequest(tableNum=table, orderId=order.id, status="pending", createdAt=utcnow())
+        print_request = PrintRequest(tableNum=table, orderId=order.id, status="pending", createdAt=utcnow(),
+                                     ticket=json.dumps(ticket, ensure_ascii=False))
         db.add(print_request)
     db.commit()
     db.refresh(order)
 
     notify_order(rid, order.id)
     if print_request is not None:
-        # Só os itens deste lançamento: a cozinha não recebe de novo o que já foi pedido.
-        # A observação não é gravada no banco (não há coluna); vai só no ticket da cozinha.
-        ticket = {
-            "tableNum": table,
-            "waiterName": auth.name or "Não informado",
-            "createdAt": iso(order.createdAt),
-            "items": [{"name": catalog[pid][1], "quantity": qty, "price": catalog[pid][0], "observation": note}
-                      for pid, qty, note in requested],
-        }
         notify_print(rid, print_request.id, order.id, print_request.status, ticket)
     return row(order)
 
 
-def _settle(db: DB, orders: list[Order], cashier: Cashier) -> None:
+def _settle(db: DB, orders: list[Order], cashier: Cashier | None) -> None:
     db.execute(
         update(Order)
         .where(Order.id.in_([o.id for o in orders]))
-        .values(status="CONCLUIDO", cashierId=cashier.id, kitchenStatus="DELIVERED")
+        .values(status="CONCLUIDO", cashierId=cashier.id if cashier else None, kitchenStatus="DELIVERED")
     )
+
+
+NO_CASHIER = "Não há um caixa aberto para registrar o pagamento."
+
+
+def _is_zeroed(orders: list[Order], paid: dict[str, float]) -> bool:
+    """Mesa zerada: nada a cobrar (itens removidos ou cortesia de R$ 0) e nenhum valor recebido.
+    Pode ser fechada sem caixa aberto, porque não entra dinheiro."""
+    bill = sum(o.total or 0 for o in orders)
+    received = sum(o.paidCash + o.paidPix + o.paidCard + o.tip for o in orders)
+    sent = paid["paidCash"] + paid["paidPix"] + paid["paidCard"] + paid["tip"]
+    return round(bill * 100) <= 0 and round(received * 100) == 0 and round(sent * 100) == 0
 
 
 @router.post("/orders/close")
@@ -159,12 +174,12 @@ def close_table(payload: Payload, auth: AuthDep, db: DB):
     table = int_id(payload.get("tableNum"), "tableNum")
     rid = auth.restaurantId
 
-    cashier = _open_cashier(db, rid)
-    if cashier is None:
-        raise ApiError(400, "Não há um caixa aberto para registrar o pagamento.")
     orders = _pending_for_table(db, rid, table)
     if not orders:
         raise ApiError(400, "Nenhum pedido encontrado para esta mesa.")
+    cashier = _open_cashier(db, rid)
+    if cashier is None and not _is_zeroed(orders, paid):
+        raise ApiError(400, NO_CASHIER)
 
     _settle(db, orders, cashier)
     last = orders[-1]
@@ -183,12 +198,12 @@ def pay_table(payload: Payload, auth: AuthDep, db: DB):
     table = int_id(payload.get("tableNum"), "tableNum")
     rid = auth.restaurantId
 
-    cashier = _open_cashier(db, rid)
-    if cashier is None:
-        raise ApiError(400, "Não há um caixa aberto para registrar o pagamento.")
     orders = _pending_for_table(db, rid, table)
     if not orders:
         raise ApiError(400, "Nenhum pedido aberto encontrado para esta mesa.")
+    cashier = _open_cashier(db, rid)
+    if cashier is None and not _is_zeroed(orders, paid):
+        raise ApiError(400, NO_CASHIER)
 
     last = orders[-1]
     last.paidCash += paid["paidCash"]
@@ -203,7 +218,7 @@ def pay_table(payload: Payload, auth: AuthDep, db: DB):
     if fully_paid:
         db.flush()
         _settle(db, orders, cashier)
-    else:
+    elif cashier is not None:
         last.cashierId = cashier.id
     db.commit()
     db.refresh(last)
@@ -240,10 +255,31 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
         "tableNum": order.tableNum,
         "waiterName": waiter or "Não informado",
         "createdAt": iso(order.createdAt),
-        "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price} for i in items],
+        "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price, "observation": i.observation or ""}
+                  for i in items],
     }
+    request.ticket = json.dumps(ticket, ensure_ascii=False)
+    db.commit()
     notify_print(rid, request.id, order.id, request.status, ticket)
     return row(request)
+
+
+@router.get("/print-requests/pending")
+def pending_print_requests(auth: AuthDep, db: DB):
+    """Comandas que não saíram porque o computador estava desconectado. Ele busca ao (re)conectar."""
+    since = utcnow() - timedelta(hours=2)
+    requests = db.scalars(
+        select(PrintRequest)
+        .join(Order, Order.id == PrintRequest.orderId)
+        .where(Order.restaurantId == auth.restaurantId,
+               PrintRequest.status.in_(("pending", "pending_bill")),
+               PrintRequest.createdAt >= since,
+               PrintRequest.ticket.is_not(None))
+        .order_by(PrintRequest.id)
+        .limit(50)
+    )
+    return [{"type": "print", "id": r.id, "orderId": r.orderId, "status": r.status, **json.loads(r.ticket)}
+            for r in requests]
 
 
 @router.patch("/print-requests/{request_id}")
