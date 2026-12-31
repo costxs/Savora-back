@@ -18,6 +18,7 @@ from fastapi import Depends, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from . import billing
 from .config import settings
 from .db import get_db
 from .models import Cashier, Category, Order, OrderItem, PaymentMethod, PrintRequest, Product, Shift, User
@@ -155,11 +156,16 @@ POLICY: tuple[Rule, ...] = (
     rule("POST", "/cashier/close", CASH),
     rule("GET", "/cashier/tips", CASH),
     rule("GET", "/cashier/active-sales", CASH),
+    rule("GET", "/cashier/movements", CASH),
+    rule("POST", "/cashier/movements", CASH),
     rule("GET", "/cashier/:id/report", CASH, "cashier"),
     rule("GET", "/orders/open", FLOOR),
     rule("POST", "/orders", FLOOR),
     rule("POST", "/orders/close", FLOOR),
     rule("POST", "/orders/pay", FLOOR),
+    rule("POST", "/orders/transfer", FLOOR),
+    # Garçom não dá desconto: passa por quem responde pelo caixa.
+    rule("POST", "/orders/discount", CASH),
     rule("GET", "/orders/:id", ALL, "order"),
     # Garçom só remove o que lançou, em pedido aberto (checado na rota).
     rule("DELETE", "/orders/:id", MANAGERS + ("WAITER",), "order"),
@@ -194,12 +200,19 @@ POLICY: tuple[Rule, ...] = (
     rule("POST", "/users", MANAGERS),
     rule("PUT", "/users/:id", MANAGERS, "user"),
     rule("POST", "/users/change-password", ALL),
+    rule("GET", "/subscription", ALL),
+    rule("POST", "/subscription/check", ALL),
+    rule("POST", "/subscription/pay", MANAGERS),
 )
 
 PUBLIC = {
     ("POST", "/login"), ("POST", "/restaurants"), ("GET", "/health"),
     ("POST", "/password/forgot"), ("POST", "/password/reset"),
+    ("POST", "/webhooks/asaas"),  # confere o próprio token
 }
+
+# O que continua funcionando com a assinatura vencida: ver a situação e pagar.
+WITHOUT_SUBSCRIPTION = {"/subscription", "/subscription/check", "/subscription/pay", "/users/change-password"}
 
 
 def _belongs(db: Session, resource: Resource, id_: int, rid: int) -> bool:
@@ -251,6 +264,10 @@ def guard(request: Request, db: Session = Depends(get_db)) -> None:
     matched = next((r for r in POLICY if r.method == method and r.path.match(path)), None)
     if matched is None or auth.role not in ROLES or auth.role not in matched.roles:
         raise ApiError(403, "Você não tem permissão para esta ação.")
+
+    if path not in WITHOUT_SUBSCRIPTION and billing.is_blocked(db, auth.restaurantId):
+        raise ApiError(402, "Assinatura vencida. O administrador precisa fazer o pagamento para liberar o acesso.",
+                       "SUBSCRIPTION_BLOCKED")
 
     if matched.owns:
         target = int(matched.path.match(path).group(1))

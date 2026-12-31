@@ -3,7 +3,7 @@ import logging
 from datetime import timedelta
 
 from fastapi import APIRouter
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import selectinload
 
 from ..db import DB
@@ -30,12 +30,46 @@ def _open_cashier(db: DB, restaurant_id: int) -> Cashier | None:
     )
 
 
-def _pending_for_table(db: DB, restaurant_id: int, table: int) -> list[Order]:
-    return list(db.scalars(
+def _opened_at(db: DB, restaurant_id: int, table: int, fallback: Order) -> str | None:
+    """Hora em que a mesa foi aberta: o primeiro pedido ainda em aberto. Sai na comanda da cozinha."""
+    first = db.scalar(select(func.min(Order.createdAt))
+                      .where(Order.tableNum == table, Order.status == "PENDENTE", Order.restaurantId == restaurant_id))
+    return iso(first or fallback.createdAt)
+
+
+def _pending_for_table(db: DB, restaurant_id: int, table: int, lock: bool = False) -> list[Order]:
+    query = (
         select(Order)
         .where(Order.tableNum == table, Order.status == "PENDENTE", Order.restaurantId == restaurant_id)
         .order_by(Order.id)
-    ))
+    )
+    return list(db.scalars(query.with_for_update() if lock else query))
+
+
+# Da menos para a mais adiantada na cozinha.
+KITCHEN_ORDER = ("PENDING", "PREPARING", "READY", "DELIVERED")
+
+
+def _merge(db: DB, target: Order, others: list[Order]) -> None:
+    """Passa itens, pagamentos parciais e desconto dos outros pedidos para `target` e apaga os outros."""
+    ids = [o.id for o in others]
+    if not ids:
+        return
+    for other in others:
+        for field in ("total", "discount", *PAYMENT_FIELDS):
+            setattr(target, field, round((getattr(target, field) + getattr(other, field)) * 100) / 100)
+        target.cashierId = target.cashierId or other.cashierId
+        target.discountBy = target.discountBy or other.discountBy
+        target.discountReason = target.discountReason or other.discountReason
+        target.createdAt = min(target.createdAt, other.createdAt)
+        if other.kitchenStatus in KITCHEN_ORDER and target.kitchenStatus in KITCHEN_ORDER:
+            target.kitchenStatus = min(target.kitchenStatus, other.kitchenStatus, key=KITCHEN_ORDER.index)
+    db.execute(update(OrderItem).where(OrderItem.orderId.in_(ids)).values(orderId=target.id))
+    db.execute(update(PrintRequest).where(PrintRequest.orderId.in_(ids)).values(orderId=target.id))
+    db.flush()
+    db.execute(delete(Order).where(Order.id.in_(ids)).execution_options(synchronize_session=False))
+    for other in others:
+        db.expunge(other)
 
 
 @router.get("/orders/open")
@@ -56,7 +90,7 @@ def open_orders(auth: AuthDep, db: DB):
         if current is None:
             merged[order.tableNum] = data
             continue
-        for field in ("total", "paidCash", "paidPix", "paidCard", "change", "tip"):
+        for field in ("total", "discount", "paidCash", "paidPix", "paidCard", "change", "tip"):
             current[field] += data[field]
         current["items"].extend(data["items"])
         if order.id > current["id"]:
@@ -131,7 +165,7 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
     ticket = {
         "tableNum": table,
         "waiterName": auth.name or "Não informado",
-        "createdAt": iso(order.createdAt),
+        "createdAt": _opened_at(db, rid, table, order),
         "items": [{"name": catalog[pid][1], "quantity": qty, "price": catalog[pid][0], "observation": note}
                   for pid, qty, note in requested],
     }
@@ -174,7 +208,7 @@ def close_table(payload: Payload, auth: AuthDep, db: DB):
     table = int_id(payload.get("tableNum"), "tableNum")
     rid = auth.restaurantId
 
-    orders = _pending_for_table(db, rid, table)
+    orders = _pending_for_table(db, rid, table, lock=True)
     if not orders:
         raise ApiError(400, "Nenhum pedido encontrado para esta mesa.")
     cashier = _open_cashier(db, rid)
@@ -183,8 +217,9 @@ def close_table(payload: Payload, auth: AuthDep, db: DB):
 
     _settle(db, orders, cashier)
     last = orders[-1]
+    # Soma ao que já foi pago em partes; substituir apagaria esses valores do caixa.
     for field, value in paid.items():
-        setattr(last, field, value)
+        setattr(last, field, round((getattr(last, field) + value) * 100) / 100)
     db.commit()
     db.refresh(last)
     notify_order(rid, last.id)
@@ -198,7 +233,7 @@ def pay_table(payload: Payload, auth: AuthDep, db: DB):
     table = int_id(payload.get("tableNum"), "tableNum")
     rid = auth.restaurantId
 
-    orders = _pending_for_table(db, rid, table)
+    orders = _pending_for_table(db, rid, table, lock=True)
     if not orders:
         raise ApiError(400, "Nenhum pedido aberto encontrado para esta mesa.")
     cashier = _open_cashier(db, rid)
@@ -226,6 +261,70 @@ def pay_table(payload: Payload, auth: AuthDep, db: DB):
     return {"order": row(last), "isFullyPaid": fully_paid}
 
 
+@router.post("/orders/transfer")
+def transfer_table(payload: Payload, auth: AuthDep, db: DB):
+    """Muda a mesa de lugar. Se o destino estiver ocupado, só junta as contas com `merge`."""
+    rid = auth.restaurantId
+    source, target = int_id(payload.get("fromTable"), "fromTable"), int_id(payload.get("toTable"), "toTable")
+    if source == target:
+        raise ApiError(400, "Escolha uma mesa diferente.")
+
+    # Trava sempre na mesma ordem: duas transferências cruzadas não ficam esperando uma à outra.
+    locked = {table: _pending_for_table(db, rid, table, lock=True) for table in sorted((source, target))}
+    moving, staying = locked[source], locked[target]
+    if not moving:
+        raise ApiError(404, f"A mesa {source} não tem pedido aberto.")
+    if staying and payload.get("merge") is not True:
+        raise ApiError(409, f"A mesa {target} está ocupada. Para somar as duas contas, use Juntar.", "TABLE_BUSY")
+
+    order = (staying or moving)[0]
+    if not staying:
+        if order.clientName == f"Mesa {source}":
+            order.clientName = f"Mesa {target}"
+        order.tableNum = target
+        order.tableId = None
+    _merge(db, order, [o for o in staying + moving if o is not order])
+    db.commit()
+    db.refresh(order)
+    notify_order(rid, order.id)
+    log.info("Mesa %s %s mesa %s por %s", source, "juntada à" if staying else "transferida para a", target, auth.userId)
+    return row(order)
+
+
+@router.post("/orders/discount")
+def discount_table(payload: Payload, auth: AuthDep, db: DB):
+    """Define o desconto da mesa em reais. Zero remove."""
+    rid = auth.restaurantId
+    table = int_id(payload.get("tableNum"), "tableNum")
+    amount = money(payload.get("amount"), "amount")
+    reason = payload.get("reason")
+    reason = text(reason, "motivo", 140) if reason else None
+
+    orders = _pending_for_table(db, rid, table, lock=True)
+    if not orders:
+        raise ApiError(404, "Nenhum pedido aberto nesta mesa.")
+    order = orders[0]
+    _merge(db, order, orders[1:])
+
+    gross = order.total + order.discount
+    paid = order.paidCash + order.paidPix + order.paidCard
+    if round(amount * 100) > round((gross - paid) * 100):
+        raise ApiError(400, f"O desconto pode ser de até {_brl(gross - paid)} nesta mesa.")
+    order.discount = amount
+    order.total = round((gross - amount) * 100) / 100
+    order.discountBy = (auth.name or "Não informado")[:120] if amount else None
+    order.discountReason = reason if amount else None
+    db.commit()
+    db.refresh(order)
+    notify_order(rid, order.id)
+    log.info("Desconto de %.2f na mesa %s por %s", amount, table, auth.userId)
+    return row(order)
+
+
+def _brl(value: float) -> str:
+    return "R$ " + f"{value:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
 @router.post("/print-requests")
 def create_print_request(payload: Payload, auth: AuthDep, db: DB):
     rid = auth.restaurantId
@@ -244,9 +343,10 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
     db.commit()
 
     # A conta leva todos os pedidos abertos da mesa, não só o informado.
-    order_ids = [order.id]
+    billed = [order]
     if is_bill:
-        order_ids = [o.id for o in _pending_for_table(db, rid, order.tableNum)] or order_ids
+        billed = _pending_for_table(db, rid, order.tableNum) or billed
+    order_ids = [o.id for o in billed]
     items = db.scalars(select(OrderItem).where(OrderItem.orderId.in_(order_ids)).order_by(OrderItem.id))
     waiter = None
     if order.waiterId and order.waiterId.isdigit():
@@ -254,10 +354,12 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
     ticket = {
         "tableNum": order.tableNum,
         "waiterName": waiter or "Não informado",
-        "createdAt": iso(order.createdAt),
+        "createdAt": _opened_at(db, rid, order.tableNum, order),
         "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price, "observation": i.observation or ""}
                   for i in items],
     }
+    if is_bill:
+        ticket["discount"] = sum(o.discount for o in billed)
     request.ticket = json.dumps(ticket, ensure_ascii=False)
     db.commit()
     notify_print(rid, request.id, order.id, request.status, ticket)
@@ -327,7 +429,8 @@ def delete_order(order_id: int, auth: AuthDep, db: DB):
 @router.delete("/orders/items/{item_id}")
 def delete_item(item_id: int, auth: AuthDep, db: DB):
     item = db.get(OrderItem, item_id)
-    order = db.get(Order, item.orderId)
+    # Travado porque o desconto é recalculado a partir do total lido aqui.
+    order = db.get(Order, item.orderId, with_for_update=True)
     if order.status != "PENDENTE":
         raise ApiError(409, "Só é possível remover itens de pedidos abertos.")
     _waiter_owns(auth, order)
@@ -336,7 +439,10 @@ def delete_item(item_id: int, auth: AuthDep, db: DB):
         item.quantity -= 1
     else:
         db.delete(item)
-    order.total = Order.total - item.price  # Subtrai o valor de UMA unidade
+    # Subtrai o valor de UMA unidade. O desconto nunca passa do que sobrou na mesa.
+    gross = max(0, round((order.total + order.discount - item.price) * 100) / 100)
+    order.discount = min(order.discount, gross)
+    order.total = round((gross - order.discount) * 100) / 100
     db.commit()
     notify_order(auth.restaurantId, order.id)
     return {"success": True, "message": "Unidade do item removida e total atualizado."}

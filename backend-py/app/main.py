@@ -9,13 +9,16 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import inspect
+from sqlalchemy.exc import OperationalError
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import settings
+from .db import engine
 from .events import bus
 from .events import router as events_router
-from .routes import auth, cashier, catalog, orders, password, reports, staff
+from .routes import auth, cashier, catalog, orders, password, reports, staff, subscription
 from .security import guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -47,7 +50,8 @@ class HardeningMiddleware:
         headers = dict(scope["headers"])
         length = headers.get(b"content-length")
         too_big = length is not None and (not length.isdigit() or int(length) > MAX_BODY_BYTES)
-        chunked = b"chunked" in headers.get(b"transfer-encoding", b"")
+        # O webhook limita o corpo enquanto lê, depois de conferir o token.
+        chunked = b"chunked" in headers.get(b"transfer-encoding", b"") and scope["path"] != "/webhooks/asaas"
         if too_big or chunked:
             response = JSONResponse({"error": "Requisição grande demais."}, status_code=413)
             return await response(scope, receive, send)
@@ -69,8 +73,22 @@ class HardeningMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+def _check_schema() -> None:
+    """Sem o SQL da versão, toda consulta de pedido falharia. Parar aqui faz o Render manter a versão anterior no ar."""
+    try:
+        tables = inspect(engine)
+        ready = tables.has_table("Subscription", settings.db_schema) and any(
+            column["name"] == "discount" for column in tables.get_columns("Order", settings.db_schema))
+    except OperationalError:
+        log.warning("Banco indisponível ao iniciar; estrutura não conferida.")
+        return
+    if not ready:
+        raise RuntimeError("Rode sql/2026_assinatura_caixa_desconto.sql no Supabase antes de publicar esta versão.")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    await asyncio.to_thread(_check_schema)
     bus.bind(asyncio.get_running_loop())
     yield
 
@@ -84,7 +102,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if settings.enable_docs else None,
 )
 
-for module in (auth, cashier, orders, catalog, password, reports, staff):
+for module in (auth, cashier, orders, catalog, password, reports, staff, subscription):
     app.include_router(module.router)
 app.include_router(events_router)
 
@@ -101,8 +119,9 @@ app.add_middleware(
 @app.exception_handler(StarletteHTTPException)
 async def http_error(_: Request, exc: StarletteHTTPException):
     detail = exc.detail if isinstance(exc.detail, str) else "Erro."
+    code = getattr(exc, "code", None)
     return JSONResponse(
-        {"error": MESSAGES.get(detail, detail)},
+        {"error": MESSAGES.get(detail, detail), **({"code": code} if code else {})},
         status_code=exc.status_code,
         headers=getattr(exc, "headers", None),
     )

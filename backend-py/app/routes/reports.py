@@ -107,9 +107,11 @@ def dre(auth: AuthDep, db: DB):
     ))
     expenses = list(db.scalars(select(Expense).where(Expense.restaurantId == rid)))
 
-    gross = sum(o.total for o in orders)
-    deductions = gross * 0.06  # Estimativa de 6% de impostos
-    net = gross - deductions
+    discounts = sum(o.discount for o in orders)
+    billed = sum(o.total for o in orders)
+    gross = billed + discounts
+    deductions = billed * 0.06  # Estimativa de 6% de impostos
+    net = billed - deductions
     # Sem custo cadastrado, estima 30% do preço.
     cmv = sum(
         (item.product.cost if item.product.cost > 0 else item.price * 0.3) * item.quantity
@@ -123,6 +125,7 @@ def dre(auth: AuthDep, db: DB):
 
     return [
         {"label": "Receita Bruta", "value": gross, "type": "positive", "bold": True},
+        {"label": "(-) Descontos nas mesas", "value": -discounts, "type": "negative"},
         {"label": "(-) Deduções / Impostos (Est. 6%)", "value": -deductions, "type": "negative"},
         {"label": "= Receita Líquida", "value": net, "type": "result", "bold": True},
         {"label": "(-) CMV (Custo Mercadoria)", "value": -cmv, "type": "negative"},

@@ -12,8 +12,11 @@ MAX_INT = 2_147_483_647
 
 
 class ApiError(HTTPException):
-    def __init__(self, status: int, message: str) -> None:
+    """`code` identifica o erro para o aplicativo, quando a mensagem não basta."""
+
+    def __init__(self, status: int, message: str, code: str | None = None) -> None:
         super().__init__(status_code=status, detail=message)
+        self.code = code
 
 
 def _number(value: Any) -> float:
@@ -52,6 +55,25 @@ def text(value: Any, field: str, max_len: int = 120) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > max_len:
         raise ApiError(400, f"Campo inválido: {field}.")
     return value.strip()
+
+
+def cpf_cnpj(value: Any) -> str:
+    """CPF ou CNPJ de quem paga, sem pontuação e com os dígitos conferidos. Aceita o CNPJ com letras."""
+    doc = re.sub(r"[.\-/\s]", "", value).upper() if isinstance(value, str) else ""
+
+    def check(size: int, weights: list[int]) -> bool:
+        total = sum((ord(c) - 48) * w for c, w in zip(doc[:size], weights, strict=True))
+        digit = 11 - total % 11
+        return int(doc[size]) == (0 if digit >= 10 else digit)
+
+    if re.fullmatch(r"\d{11}", doc) and len(set(doc)) > 1:
+        if check(9, list(range(10, 1, -1))) and check(10, list(range(11, 1, -1))):
+            return doc
+    if re.fullmatch(r"[0-9A-Z]{12}\d{2}", doc) and len(set(doc)) > 1:
+        weights = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+        if check(12, weights) and check(13, [6, *weights]):
+            return doc
+    raise ApiError(400, "Informe um CPF ou CNPJ válido.")
 
 
 def valid_password(value: Any) -> str:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, MetaData, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, MetaData, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from .config import settings
@@ -88,6 +88,43 @@ class Cashier(Base):
     restaurantId: Mapped[int | None] = mapped_column(Integer, fk("Restaurant.id"))
 
 
+class CashMovement(Base):
+    """Dinheiro que sai (sangria) ou entra (suprimento) na gaveta fora das vendas."""
+    __tablename__ = "CashMovement"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    cashierId: Mapped[int] = mapped_column(Integer, fk("Cashier.id"))
+    restaurantId: Mapped[int] = mapped_column(Integer, fk("Restaurant.id"))
+    type: Mapped[str] = mapped_column(String(12))
+    amount: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str | None] = mapped_column(String(140), nullable=True)
+    userId: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    userName: Mapped[str] = mapped_column(String(120))
+    createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Subscription(Base):
+    """Acesso do restaurante. `validUntil` é o último dia pago (ou grátis)."""
+    __tablename__ = "Subscription"
+    restaurantId: Mapped[int] = mapped_column(Integer, fk("Restaurant.id"), primary_key=True, autoincrement=False)
+    validUntil: Mapped[date] = mapped_column(Date)
+    customerId: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SubscriptionPayment(Base):
+    __tablename__ = "SubscriptionPayment"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    restaurantId: Mapped[int] = mapped_column(Integer, fk("Restaurant.id"))
+    externalId: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
+    value: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(12), default="PENDING")  # PENDING, PAID, REVERSED, CANCELED
+    method: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    url: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    createdAt: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    paidAt: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    validUntil: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+
 class Category(Base):
     __tablename__ = "Category"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -125,6 +162,10 @@ class Order(Base):
     paidCard: Mapped[float] = mapped_column(Float, default=0.0)
     change: Mapped[float] = mapped_column(Float, default=0.0)
     tip: Mapped[float] = mapped_column(Float, default=0.0)
+    # `total` já vem com o desconto abatido; o valor dos produtos é total + discount.
+    discount: Mapped[float] = mapped_column(Float, default=0.0)
+    discountBy: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    discountReason: Mapped[str | None] = mapped_column(String(140), nullable=True)
     cashierId: Mapped[int | None] = mapped_column(Integer, fk("Cashier.id"))
     tableId: Mapped[int | None] = mapped_column(Integer, fk("Table.id"))
     restaurantId: Mapped[int | None] = mapped_column(Integer, fk("Restaurant.id"))

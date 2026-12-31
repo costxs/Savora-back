@@ -4,6 +4,7 @@ from fastapi import APIRouter, Request
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from .. import billing
 from ..db import DB
 from ..models import Restaurant, User
 from ..security import Auth, SlidingWindow, client_ip, hash_password, is_hashed, sign_token, verify_password
@@ -37,7 +38,8 @@ def login(request: Request, payload: Payload, db: DB):
     def invalid() -> ApiError:
         login_limiter.hit(key)
         if by_email:
-            return ApiError(401, "Email ou senha incorretos.")
+            # Mesma mensagem exista ou não a conta; a dica cobre quem ainda não cadastrou o email.
+            return ApiError(401, "Email ou senha incorretos. Se o seu email ainda não foi cadastrado, entre com o usuário e o código do restaurante.")
         return ApiError(401, "Restaurante, usuário ou senha incorretos.")
 
     fields = (email, password) if by_email else (slug, username, password)
@@ -104,6 +106,7 @@ def register(request: Request, payload: Payload, db: DB):
         db.flush()
         db.add(User(name=owner, username=username, email=email, password=hash_password(password), role="ADMIN",
                     restaurantId=restaurant.id))
+        billing.ensure(db, restaurant.id)  # começa com os 30 dias grátis
         db.commit()
     except IntegrityError:
         db.rollback()

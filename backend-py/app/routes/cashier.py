@@ -6,7 +6,7 @@ from sqlalchemy.orm import selectinload
 
 from ..config import settings
 from ..db import DB
-from ..models import Cashier, Order, User, utcnow
+from ..models import CashMovement, Cashier, Order, User, utcnow
 from ..security import AuthDep
 from ..serialize import order_with_items, row
 from ..validation import ApiError, hhmm, int_id, money, text
@@ -40,6 +40,22 @@ def _open_cashier(db: DB, restaurant_id: int) -> Cashier | None:
     )
 
 
+def _movements(db: DB, cashier_id: int) -> list[CashMovement]:
+    return list(db.scalars(
+        select(CashMovement).where(CashMovement.cashierId == cashier_id).order_by(CashMovement.id)
+    ))
+
+
+def _moved(movements: list[CashMovement], kind: str) -> float:
+    return round(sum(m.amount for m in movements if m.type == kind) * 100) / 100
+
+
+def _drawer(cashier: Cashier, orders: list[Order], movements: list[CashMovement]) -> float:
+    """Dinheiro que deve estar na gaveta: fundo + recebido em dinheiro - troco + suprimentos - sangrias."""
+    cash = cashier.initialVal + sum(o.paidCash - o.change for o in orders)
+    return round((cash + _moved(movements, "SUPRIMENTO") - _moved(movements, "SANGRIA")) * 100) / 100
+
+
 @router.get("/status")
 def status(auth: AuthDep, db: DB, start: str | None = None, end: str | None = None):
     cashier = _open_cashier(db, auth.restaurantId)
@@ -47,7 +63,17 @@ def status(auth: AuthDep, db: DB, start: str | None = None, end: str | None = No
         return None
     orders = list(db.scalars(select(Order).where(Order.cashierId == cashier.id).order_by(Order.id)))
     total = sum(o.total for o in _shift_filter(orders, start, end))
-    return {**row(cashier), "orders": [row(o) for o in orders], "totalSales": total}
+    movements = _movements(db, cashier.id)
+    return {
+        **row(cashier),
+        "orders": [row(o) for o in orders],
+        "totalSales": total,
+        "totalDiscounts": sum(o.discount for o in orders),
+        "withdrawals": _moved(movements, "SANGRIA"),
+        "deposits": _moved(movements, "SUPRIMENTO"),
+        "drawer": _drawer(cashier, orders, movements),
+        "movements": [row(m) for m in movements],
+    }
 
 
 @router.get("/history")
@@ -98,18 +124,67 @@ def close_cashier(payload: Payload, auth: AuthDep, db: DB):
     return row(cashier)
 
 
+@router.get("/movements")
+def movements(auth: AuthDep, db: DB):
+    cashier = _open_cashier(db, auth.restaurantId)
+    return [row(m) for m in _movements(db, cashier.id)] if cashier else []
+
+
+@router.post("/movements")
+def create_movement(payload: Payload, auth: AuthDep, db: DB):
+    """Sangria (tira dinheiro da gaveta) ou suprimento (coloca). Não se apaga: um erro se corrige com o contrário."""
+    kind = payload.get("type")
+    if kind not in ("SANGRIA", "SUPRIMENTO"):
+        raise ApiError(400, "Tipo inválido.")
+    amount = money(payload.get("amount"), "amount")
+    if amount <= 0:
+        raise ApiError(400, "Informe um valor maior que zero.")
+    reason = payload.get("reason")
+    reason = text(reason, "motivo", 140) if reason else None
+
+    cashier = _open_cashier(db, auth.restaurantId)
+    if cashier is None:
+        raise ApiError(400, "Abra o caixa antes de registrar sangria ou suprimento.")
+    # Trava o caixa: duas sangrias ao mesmo tempo não podem tirar o mesmo dinheiro, nem entrar num caixa já fechado.
+    db.refresh(cashier, with_for_update=True)
+    if cashier.status != "Aberto":
+        raise ApiError(400, "O caixa acabou de ser fechado.")
+
+    if kind == "SANGRIA":
+        orders = list(db.scalars(select(Order).where(Order.cashierId == cashier.id)))
+        available = _drawer(cashier, orders, _movements(db, cashier.id))
+        if round(amount * 100) > round(available * 100):
+            value = f"{max(available, 0):.2f}".replace(".", ",")
+            raise ApiError(400, f"Pelo sistema há R$ {value} em dinheiro na gaveta. A sangria não pode ser maior.")
+
+    movement = CashMovement(cashierId=cashier.id, restaurantId=auth.restaurantId, type=kind, amount=amount,
+                            reason=reason, userId=auth.userId, userName=(auth.name or "Não informado")[:120],
+                            createdAt=utcnow())
+    db.add(movement)
+    db.commit()
+    return row(movement)
+
+
 @router.get("/{cashier_id}/report")
 def report(cashier_id: int, db: DB):
     cashier = db.get(Cashier, cashier_id)
     orders = list(db.scalars(select(Order).where(Order.cashierId == cashier_id).order_by(Order.id)))
+    movements = _movements(db, cashier_id)
     system = {
         "totalSales": sum(o.total for o in orders),
         "totalTips": sum(o.tip for o in orders),
-        "expectedCash": sum(o.paidCash - o.change for o in orders) + cashier.initialVal,
+        "totalDiscounts": sum(o.discount for o in orders),
+        "withdrawals": _moved(movements, "SANGRIA"),
+        "deposits": _moved(movements, "SUPRIMENTO"),
+        "expectedCash": _drawer(cashier, orders, movements),
         "expectedPix": sum(o.paidPix for o in orders),
         "expectedCard": sum(o.paidCard for o in orders),
     }
-    return {"cashier": {**row(cashier), "orders": [row(o) for o in orders]}, "system": system}
+    return {
+        "cashier": {**row(cashier), "orders": [row(o) for o in orders]},
+        "system": system,
+        "movements": [row(m) for m in movements],
+    }
 
 
 @router.get("/tips")

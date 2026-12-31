@@ -1,6 +1,6 @@
 """Converte linhas do banco no mesmo JSON que o Prisma devolvia ao frontend."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from .models import Base, Order
@@ -18,7 +18,7 @@ def row(obj: Base | None) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
     for column in obj.__table__.columns:
         value = getattr(obj, column.key)
-        out[column.key] = iso(value) if isinstance(value, datetime) else value
+        out[column.key] = iso(value) if isinstance(value, datetime) else value.isoformat() if isinstance(value, date) else value
     return out
 
 
