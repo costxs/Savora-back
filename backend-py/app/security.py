@@ -260,6 +260,9 @@ def guard(request: Request, db: Session = Depends(get_db)) -> None:
         raise ApiError(401, "Sessão expirada. Faça login novamente.") from None
 
     auth = _cached_user(db, user_id)
+    # As telas abrem conforme o cargo do login: se ele mudou, a pessoa entra de novo.
+    if payload.get("role") != auth.role:
+        raise ApiError(401, "Seu cargo mudou. Entre de novo.")
 
     matched = next((r for r in POLICY if r.method == method and r.path.match(path)), None)
     if matched is None or auth.role not in ROLES or auth.role not in matched.roles:
@@ -299,6 +302,11 @@ def _cached_user(db: Session, user_id: int) -> Auth:
         _auth_cache.clear()
     _auth_cache[user_id] = (now + AUTH_CACHE_SECONDS, auth)
     return auth
+
+
+def forget_user(user_id: int) -> None:
+    """Faz a troca de cargo valer já no próximo acesso."""
+    _auth_cache.pop(user_id, None)
 
 
 def current_auth(request: Request, _: None = Depends(guard)) -> Auth:
