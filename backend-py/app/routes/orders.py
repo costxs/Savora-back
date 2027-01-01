@@ -72,14 +72,48 @@ def _merge(db: DB, target: Order, others: list[Order]) -> None:
         db.expunge(other)
 
 
+PENDING_LIFE = timedelta(hours=2)  # depois disso o computador não imprime mais o que ficou parado
+
+
+def _bill_prints(db: DB, order_ids: list[int]) -> dict[tuple[int, int], PrintRequest]:
+    """Último controle de mesa (conta) que saiu, ou está para sair, por pedido e mesa. O que falhou não conta.
+    A mesa entra na chave porque, ao transferir ou juntar, o papel antigo deixa de valer."""
+    if not order_ids:
+        return {}
+    requests = db.scalars(
+        select(PrintRequest)
+        .where(PrintRequest.orderId.in_(order_ids),
+               PrintRequest.status.in_(("printed", "pending_bill")),
+               PrintRequest.ticket.contains('"kind": "bill"', autoescape=True))
+        .order_by(PrintRequest.id)
+    )
+    since = utcnow() - PENDING_LIFE
+    return {(r.orderId, r.tableNum): r for r in requests if r.status == "printed" or r.createdAt >= since}
+
+
+def _bill_content(items: list[tuple], discount: float) -> tuple:
+    return sorted((name, quantity, round(price, 2)) for name, quantity, price in items), round(discount or 0, 2)
+
+
+def _bill_print(request: PrintRequest | None, data: dict) -> dict | None:
+    """O que as telas mostram sobre o controle já impresso, e se a mesa mudou depois dele."""
+    if request is None:
+        return None
+    ticket = json.loads(request.ticket)
+    printed = _bill_content([(i["name"], i["quantity"], i["price"]) for i in ticket["items"]], ticket["discount"])
+    current = _bill_content([(i["product"]["name"], i["quantity"], i["price"]) for i in data["items"]], data["discount"])
+    return {"status": "printed" if request.status == "printed" else "pending", "at": iso(request.createdAt),
+            "changed": printed != current}
+
+
 @router.get("/orders/open")
 def open_orders(auth: AuthDep, db: DB):
-    orders = db.scalars(
+    orders = list(db.scalars(
         select(Order)
         .where(Order.status == "PENDENTE", Order.restaurantId == auth.restaurantId)
         .options(selectinload(Order.items))
         .order_by(Order.id)
-    )
+    ))
     # Junta pedidos pendentes duplicados da mesma mesa.
     merged: dict[int, dict] = {}
     for order in orders:
@@ -99,6 +133,13 @@ def open_orders(auth: AuthDep, db: DB):
             current["clientName"] = order.clientName or current["clientName"]
             current["waiterId"] = order.waiterId or current["waiterId"]
             current["kitchenStatus"] = order.kitchenStatus
+    prints = _bill_prints(db, [o.id for o in orders])
+    bills = {}
+    for order in orders:
+        if (order.id, order.tableNum) in prints:
+            bills[order.tableNum] = prints[order.id, order.tableNum]
+    for table, data in merged.items():
+        data["billPrint"] = _bill_print(bills.get(table), data)
     return [merged[table] for table in sorted(merged)]
 
 
@@ -327,26 +368,28 @@ def _brl(value: float) -> str:
 
 @router.post("/print-requests")
 def create_print_request(payload: Payload, auth: AuthDep, db: DB):
+    """type "bill" é o controle de mesa (a conta). Ele sai uma vez só por mesa: para sair de novo é preciso
+    pedir com `reprint`. `printed` registra a via que o próprio computador já imprimiu."""
     rid = auth.restaurantId
+    # A trava evita duas vias quando dois aparelhos pedem ao mesmo tempo.
     order = db.scalar(select(Order).where(Order.id == int_id(payload.get("orderId"), "orderId"),
-                                          Order.restaurantId == rid))
+                                          Order.restaurantId == rid).with_for_update())
     if order is None or not order.tableNum:
         raise ApiError(404, "Pedido não encontrado.")
 
     is_bill = payload.get("type") == "bill"
-    request = PrintRequest(tableNum=order.tableNum, orderId=order.id,
-                           status="pending_bill" if is_bill else "pending", createdAt=utcnow())
-    db.add(request)
-    if is_bill:
-        db.execute(update(Table).where(Table.number == order.tableNum, Table.restaurantId == rid)
-                   .values(status="billing"))
-    db.commit()
-
+    already_printed = is_bill and payload.get("printed") is True
     # A conta leva todos os pedidos abertos da mesa, não só o informado.
     billed = [order]
     if is_bill:
         billed = _pending_for_table(db, rid, order.tableNum) or billed
     order_ids = [o.id for o in billed]
+
+    if is_bill and not already_printed and payload.get("reprint") is not True:
+        previous = [r for (_, table), r in _bill_prints(db, order_ids).items() if table == order.tableNum]
+        if previous:
+            return {**row(max(previous, key=lambda r: r.id)), "alreadyPrinted": True}
+
     items = db.scalars(select(OrderItem).where(OrderItem.orderId.in_(order_ids)).order_by(OrderItem.id))
     waiter = None
     if order.waiterId and order.waiterId.isdigit():
@@ -359,17 +402,28 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
                   for i in items],
     }
     if is_bill:
+        ticket["kind"] = "bill"
         ticket["discount"] = sum(o.discount for o in billed)
-    request.ticket = json.dumps(ticket, ensure_ascii=False)
+        if order.status == "PENDENTE":
+            db.execute(update(Table).where(Table.number == order.tableNum, Table.restaurantId == rid)
+                       .values(status="billing"))
+    status = "printed" if already_printed else "pending_bill" if is_bill else "pending"
+    request = PrintRequest(tableNum=order.tableNum, orderId=order.id, status=status, createdAt=utcnow(),
+                           ticket=json.dumps(ticket, ensure_ascii=False))
+    db.add(request)
     db.commit()
-    notify_print(rid, request.id, order.id, request.status, ticket)
+    db.refresh(request)
+    if already_printed:
+        notify_order(rid, order.id)
+    else:
+        notify_print(rid, request.id, order.id, request.status, ticket)
     return row(request)
 
 
 @router.get("/print-requests/pending")
 def pending_print_requests(auth: AuthDep, db: DB):
     """Comandas que não saíram porque o computador estava desconectado. Ele busca ao (re)conectar."""
-    since = utcnow() - timedelta(hours=2)
+    since = utcnow() - PENDING_LIFE
     requests = db.scalars(
         select(PrintRequest)
         .join(Order, Order.id == PrintRequest.orderId)
@@ -390,6 +444,8 @@ def update_print_request(request_id: int, payload: Payload, auth: AuthDep, db: D
     if status not in ("printed", "failed"):
         raise ApiError(400, "Status inválido.")
     request = db.get(PrintRequest, request_id)
+    if request.status == "printed" and status == "failed":
+        return row(request)  # Outro computador já imprimiu; este só não tem impressora.
     request.status = status
     db.commit()
     notify_print(auth.restaurantId, request.id, request.orderId, status)
