@@ -164,6 +164,7 @@ POLICY: tuple[Rule, ...] = (
     rule("POST", "/orders/close", FLOOR),
     rule("POST", "/orders/pay", FLOOR),
     rule("POST", "/orders/transfer", FLOOR),
+    rule("POST", "/orders/note", FLOOR),
     # Garçom não dá desconto: passa por quem responde pelo caixa.
     rule("POST", "/orders/discount", CASH),
     rule("GET", "/orders/:id", ALL, "order"),

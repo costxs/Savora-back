@@ -166,6 +166,8 @@ class Order(Base):
     discount: Mapped[float] = mapped_column(Float, default=0.0)
     discountBy: Mapped[str | None] = mapped_column(String(120), nullable=True)
     discountReason: Mapped[str | None] = mapped_column(String(140), nullable=True)
+    # Comentário do garçom sobre a mesa. Sai só na comanda da cozinha, nunca no recibo do cliente.
+    note: Mapped[str | None] = mapped_column(String(140), nullable=True)
     cashierId: Mapped[int | None] = mapped_column(Integer, fk("Cashier.id"))
     tableId: Mapped[int | None] = mapped_column(Integer, fk("Table.id"))
     restaurantId: Mapped[int | None] = mapped_column(Integer, fk("Restaurant.id"))

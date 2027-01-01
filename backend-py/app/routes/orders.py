@@ -76,6 +76,8 @@ def _merge(db: DB, target: Order, others: list[Order]) -> None:
         target.cashierId = target.cashierId or other.cashierId
         target.discountBy = target.discountBy or other.discountBy
         target.discountReason = target.discountReason or other.discountReason
+        if other.note and other.note != target.note:
+            target.note = f"{target.note}; {other.note}"[:140] if target.note else other.note
         target.createdAt = min(target.createdAt, other.createdAt)
         if other.kitchenStatus in KITCHEN_ORDER and target.kitchenStatus in KITCHEN_ORDER:
             target.kitchenStatus = min(target.kitchenStatus, other.kitchenStatus, key=KITCHEN_ORDER.index)
@@ -212,6 +214,8 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
             createdAt=utcnow(),
         )
         db.add(order)
+    if payload.get("note"):
+        order.note = text(payload.get("note"), "comentário", 140)
     db.flush()
 
     db.add_all(OrderItem(productId=pid, quantity=qty, price=prices[pid], orderId=order.id, observation=note or None)
@@ -222,6 +226,7 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
         "tableNum": table,
         "waiterName": auth.name or "Não informado",
         "createdAt": _opened_at(db, rid, table, order),
+        "note": order.note or "",
         "items": [{"name": catalog[pid][1], "quantity": qty, "price": catalog[pid][0], "observation": note}
                   for pid, qty, note in requested],
     }
@@ -361,6 +366,24 @@ def transfer_table(payload: Payload, auth: AuthDep, db: DB):
     return row(order)
 
 
+@router.post("/orders/note")
+def note_table(payload: Payload, auth: AuthDep, db: DB):
+    """Comentário da mesa. Vazio remove."""
+    rid = auth.restaurantId
+    table = int_id(payload.get("tableNum"), "tableNum")
+    note = payload.get("note")
+    note = text(note, "comentário", 140) if note else None
+
+    orders = _pending_for_table(db, rid, table, lock=True)
+    if not orders:
+        raise ApiError(404, "Nenhum pedido aberto nesta mesa.")
+    for order in orders:
+        order.note = note
+    db.commit()
+    notify_order(rid, orders[0].id)
+    return row(orders[0])
+
+
 @router.post("/orders/discount")
 def discount_table(payload: Payload, auth: AuthDep, db: DB):
     """Define o desconto da mesa em reais. Zero remove."""
@@ -430,7 +453,9 @@ def create_print_request(payload: Payload, auth: AuthDep, db: DB):
         "items": [{"name": i.product.name, "quantity": i.quantity, "price": i.price, "observation": i.observation or ""}
                   for i in items],
     }
-    if is_bill:
+    if not is_bill:
+        ticket["note"] = order.note or ""
+    else:
         ticket["kind"] = "bill"
         ticket["discount"] = sum(o.discount for o in billed)
         if order.status == "PENDENTE":

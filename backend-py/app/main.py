@@ -77,13 +77,16 @@ def _check_schema() -> None:
     """Sem o SQL da versão, toda consulta de pedido falharia. Parar aqui faz o Render manter a versão anterior no ar."""
     try:
         tables = inspect(engine)
-        ready = tables.has_table("Subscription", settings.db_schema) and any(
-            column["name"] == "discount" for column in tables.get_columns("Order", settings.db_schema))
+        columns = {column["name"] for column in tables.get_columns("Order", settings.db_schema)}
+        missing = [] if tables.has_table("Subscription", settings.db_schema) and "discount" in columns \
+            else ["2026_assinatura_caixa_desconto.sql"]
+        if "note" not in columns:
+            missing.append("2027_comentario_mesa.sql")
     except OperationalError:
         log.warning("Banco indisponível ao iniciar; estrutura não conferida.")
         return
-    if not ready:
-        raise RuntimeError("Rode sql/2026_assinatura_caixa_desconto.sql no Supabase antes de publicar esta versão.")
+    if missing:
+        raise RuntimeError(f"Rode no Supabase, antes de publicar esta versão: {', '.join(missing)}")
 
 
 @asynccontextmanager
