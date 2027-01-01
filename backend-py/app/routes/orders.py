@@ -256,6 +256,15 @@ def close_table(payload: Payload, auth: AuthDep, db: DB):
     if cashier is None and not _is_zeroed(orders, paid):
         raise ApiError(400, NO_CASHIER)
 
+    # O app até a 1.9 manda de novo o que já foi pago em partes. Quem fecha só com o que falta nunca passa disso.
+    already = {f: sum(getattr(o, f) for o in orders) for f in ("paidCash", "paidPix", "paidCard")}
+    received = sum(already.values())
+    if received > 0 and payload.get("onlyRemaining") is not True:
+        sent = sum(paid[f] for f in already) - paid["change"] - paid["tip"]
+        if sent > sum(o.total for o in orders) - received + 0.05:
+            for field, value in already.items():
+                paid[field] = max(0.0, paid[field] - value)
+
     _settle(db, orders, cashier)
     last = orders[-1]
     # Soma ao que já foi pago em partes; substituir apagaria esses valores do caixa.
