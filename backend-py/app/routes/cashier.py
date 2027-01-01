@@ -52,7 +52,7 @@ def _moved(movements: list[CashMovement], kind: str) -> float:
 
 def _drawer(cashier: Cashier, orders: list[Order], movements: list[CashMovement]) -> float:
     """Dinheiro que deve estar na gaveta: fundo + recebido em dinheiro - troco + suprimentos - sangrias."""
-    cash = cashier.initialVal + sum(o.paidCash - o.change for o in orders)
+    cash = cashier.initialVal + sum(o.paidCash - max(0.0, o.change) for o in orders)  # negativo só em mesa aberta, ver _net_paid
     return round((cash + _moved(movements, "SUPRIMENTO") - _moved(movements, "SANGRIA")) * 100) / 100
 
 

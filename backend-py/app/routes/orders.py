@@ -17,11 +17,26 @@ from . import Payload
 router = APIRouter()
 log = logging.getLogger("pdv.orders")
 
-PAYMENT_FIELDS = ("paidCash", "paidPix", "paidCard", "change", "tip")
+PAID_FIELDS = ("paidCash", "paidPix", "paidCard")
+PAYMENT_FIELDS = (*PAID_FIELDS, "change", "tip")
 
 
 def _payment(payload: dict) -> dict[str, float]:
     return {field: money(payload.get(field), field, 0) for field in PAYMENT_FIELDS}
+
+
+def _net_paid(order: Order) -> dict[str, float]:
+    """O que já foi pago dos produtos, sem a gorjeta, que é como as telas calculam o que falta.
+    Na conta dividida a gorjeta de cada parte entra junto no dinheiro, Pix ou cartão, para o caixa bater.
+    Enquanto a mesa está aberta, `change` negativo guarda quanto desses valores é gorjeta."""
+    tip = max(0.0, -order.change)
+    net = {}
+    for field in PAID_FIELDS:
+        value = getattr(order, field)
+        taken = min(value, tip)
+        tip -= taken
+        net[field] = round((value - taken) * 100) / 100
+    return net
 
 
 def _open_cashier(db: DB, restaurant_id: int) -> Cashier | None:
@@ -119,7 +134,7 @@ def open_orders(auth: AuthDep, db: DB):
     for order in orders:
         if not order.tableNum:
             continue
-        data = order_with_items(order)
+        data = {**order_with_items(order), **_net_paid(order), "change": 0.0}
         current = merged.get(order.tableNum)
         if current is None:
             merged[order.tableNum] = data
@@ -224,6 +239,8 @@ def create_order(payload: Payload, auth: AuthDep, db: DB):
 
 
 def _settle(db: DB, orders: list[Order], cashier: Cashier | None) -> None:
+    for order in orders:
+        order.change = max(0.0, order.change)  # mesa fechada: daqui em diante é só troco
     db.execute(
         update(Order)
         .where(Order.id.in_([o.id for o in orders]))
@@ -257,7 +274,8 @@ def close_table(payload: Payload, auth: AuthDep, db: DB):
         raise ApiError(400, NO_CASHIER)
 
     # O app até a 1.9 manda de novo o que já foi pago em partes. Quem fecha só com o que falta nunca passa disso.
-    already = {f: sum(getattr(o, f) for o in orders) for f in ("paidCash", "paidPix", "paidCard")}
+    nets = [_net_paid(o) for o in orders]
+    already = {f: sum(net[f] for net in nets) for f in PAID_FIELDS}
     received = sum(already.values())
     if received > 0 and payload.get("onlyRemaining") is not True:
         sent = sum(paid[f] for f in already) - paid["change"] - paid["tip"]
@@ -291,13 +309,15 @@ def pay_table(payload: Payload, auth: AuthDep, db: DB):
         raise ApiError(400, NO_CASHIER)
 
     last = orders[-1]
-    last.paidCash += paid["paidCash"]
-    last.paidPix += paid["paidPix"]
-    last.paidCard += paid["paidCard"]
+    # A gorjeta vem separada e foi paga na mesma forma da parte.
+    method = max(PAID_FIELDS, key=lambda f: paid[f])
+    for field in PAID_FIELDS:
+        setattr(last, field, getattr(last, field) + paid[field] + (paid["tip"] if field == method else 0))
     last.tip += paid["tip"]
+    last.change -= paid["tip"]
 
     bill = sum(o.total for o in orders)
-    paid_so_far = last.paidCash + last.paidPix + last.paidCard
+    paid_so_far = sum(sum(_net_paid(o).values()) for o in orders)
     fully_paid = round((paid_so_far - bill) * 100) >= 0
 
     if fully_paid:
@@ -357,7 +377,7 @@ def discount_table(payload: Payload, auth: AuthDep, db: DB):
     _merge(db, order, orders[1:])
 
     gross = order.total + order.discount
-    paid = order.paidCash + order.paidPix + order.paidCard
+    paid = sum(_net_paid(order).values())
     if round(amount * 100) > round((gross - paid) * 100):
         raise ApiError(400, f"O desconto pode ser de até {_brl(gross - paid)} nesta mesa.")
     order.discount = amount
